@@ -114,7 +114,7 @@ function handle_setup_test_mail(): void {
 	$check = array( 'recipient' => $recipient, 'test_id' => wp_generate_uuid4(), 'accepted' => false, 'sent_at' => time(), 'confirmed_at' => 0 );
 	setup_save_option( 'iguardian_mail_check', $check );
 	/* translators: %s: the website home URL. */
-	$message = sprintf( __( "This is an FreeFuture AI Secure Monitoring notification test for %s.\nNo operation is awaiting approval in this test.\nIf this email arrived, return to FreeFuture AI Secure Monitoring and confirm that you received it. One site owner is enough.", 'freefuture-ai-secure-monitoring' ), home_url( '/' ) );
+	$message = sprintf( __( "This is a FreeFuture AI Secure Monitoring notification test for %s.\nNo operation is awaiting approval in this test.\nIf this email arrived, return to FreeFuture AI Secure Monitoring and confirm that you received it. One site owner is enough.", 'freefuture-ai-secure-monitoring' ), home_url( '/' ) );
 	try {
 		$accepted = wp_mail( $recipient, __( 'FreeFuture AI Secure Monitoring: notification test', 'freefuture-ai-secure-monitoring' ), $message );
 	} catch ( \Throwable $error ) {

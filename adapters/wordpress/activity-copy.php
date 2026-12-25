@@ -11,10 +11,21 @@ defined( 'ABSPATH' ) || exit;
  */
 function activity_playbook( string $kind ): array {
 	switch ( $kind ) {
+		case 'login_distributed':
+			return array(
+				'title' => __( 'Repeated sign-in failures from multiple sources', 'freefuture-ai-secure-monitoring' ),
+				'why' => __( 'At least 20 failed sign-ins came from five or more estimated sources within five minutes.', 'freefuture-ai-secure-monitoring' ),
+				'steps' => array(
+					__( 'Compare recent successful sign-ins with expected activity. Review XML-RPC clients and check your edge protection.', 'freefuture-ai-secure-monitoring' ),
+				),
+				'executor' => __( 'Site administrator', 'freefuture-ai-secure-monitoring' ),
+				'verification' => __( 'Confirm that administrators and authorised clients can still sign in.', 'freefuture-ai-secure-monitoring' ),
+				'limitations' => __( 'Sources are estimates. This alert does not block a country or an entire network.', 'freefuture-ai-secure-monitoring' ),
+			);
 		case 'login_throttled':
 			return array(
 				'title' => __( 'Repeated sign-ins were temporarily paused', 'freefuture-ai-secure-monitoring' ),
-				'why' => __( 'The automatic safeguard paused new standard WordPress sign-ins from a source that reached 20 failures within five minutes. The pause lasts 60 seconds and does not lock the account permanently.', 'freefuture-ai-secure-monitoring' ),
+				'why' => __( 'One source reached 20 failures in five minutes. Only that channel was paused. Check the duration and channel below.', 'freefuture-ai-secure-monitoring' ),
 				'steps' => array(
 					__( 'Check whether a colleague had repeated password errors. People on a shared network may share the short pause.', 'freefuture-ai-secure-monitoring' ),
 					__( 'Wait for the automatic unlock, then try again with the correct credentials or use password recovery. Existing sessions remain available.', 'freefuture-ai-secure-monitoring' ),
@@ -22,7 +33,7 @@ function activity_playbook( string $kind ): array {
 				),
 				'executor' => __( 'Administrator for the initial check; technician or hosting provider if repeated.', 'freefuture-ai-secure-monitoring' ),
 				'verification' => __( 'A legitimate sign-in works after the pause and unexpected activity is investigated. Closing this case does not disable the automatic safeguard.', 'freefuture-ai-secure-monitoring' ),
-				'limitations' => __( 'This is a temporary measure on the standard WordPress login, not proof of an attack. It does not cover every authentication path or stop distributed attempts from different sources.', 'freefuture-ai-secure-monitoring' ),
+				'limitations' => __( 'Pauses apply to the selected channels. Distributed attempts are reported separately.', 'freefuture-ai-secure-monitoring' ),
 			);
 		case 'new_admin':
 			return array(

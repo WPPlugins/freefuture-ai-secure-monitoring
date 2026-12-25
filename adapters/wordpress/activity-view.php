@@ -36,6 +36,9 @@ function activity_evidence_lines( array $evidence ): array {
 		'user_ids' => __( 'Accounts to check', 'freefuture-ai-secure-monitoring' ), 'added_ids' => __( 'New privileged accounts', 'freefuture-ai-secure-monitoring' ), 'removed_ids' => __( 'Accounts no longer privileged', 'freefuture-ai-secure-monitoring' ), 'changed_ids' => __( 'Accounts with changed privileges', 'freefuture-ai-secure-monitoring' ),
 		'login_user_id' => __( 'Account used to sign in', 'freefuture-ai-secure-monitoring' ), 'admin_user_id' => __( 'Administrator account affected', 'freefuture-ai-secure-monitoring' ),
 		'login_failed' => __( 'Failed sign-in attempts', 'freefuture-ai-secure-monitoring' ), 'login_success' => __( 'Observed successful sign-ins', 'freefuture-ai-secure-monitoring' ), 'mail_attempt' => __( 'Email sending requests (not deliveries)', 'freefuture-ai-secure-monitoring' ),
+		'source_count' => __( 'Estimated sources', 'freefuture-ai-secure-monitoring' ),
+		'pause_seconds' => __( 'Pause in seconds', 'freefuture-ai-secure-monitoring' ),
+		'channel' => __( 'Sign-in channel', 'freefuture-ai-secure-monitoring' ),
 		'threshold' => __( 'Signal threshold', 'freefuture-ai-secure-monitoring' ), 'baseline_mail_max' => __( 'Highest email count in the approved reference', 'freefuture-ai-secure-monitoring' ), 'baseline_samples' => __( 'Reference periods observed', 'freefuture-ai-secure-monitoring' ),
 		'window_start' => __( 'Observation period starts', 'freefuture-ai-secure-monitoring' ), 'window_end' => __( 'Observation period ends', 'freefuture-ai-secure-monitoring' ), 'snapshot_at' => __( 'Situation checked at', 'freefuture-ai-secure-monitoring' ),
 		'baseline_approved_at' => __( 'Reference approved at', 'freefuture-ai-secure-monitoring' ), 'related_login_at' => __( 'Related sign-in time', 'freefuture-ai-secure-monitoring' ), 'related_admin_at' => __( 'Related account change time', 'freefuture-ai-secure-monitoring' ),
@@ -48,7 +51,9 @@ function activity_evidence_lines( array $evidence ): array {
 	foreach ( $labels as $key => $label ) {
 		if ( ! array_key_exists( $key, $evidence ) ) { continue; }
 		$value = $evidence[ $key ];
-		if ( in_array( $key, $lists, true ) && is_array( $value ) ) {
+		if ( 'channel' === $key && in_array( $value, array( 'wp_login', 'xmlrpc' ), true ) ) {
+			$value = 'xmlrpc' === $value ? 'XML-RPC' : 'wp-login.php';
+		} elseif ( in_array( $key, $lists, true ) && is_array( $value ) ) {
 			$names = array();
 			foreach ( array_slice( $value, 0, 100 ) as $id ) { if ( is_int( $id ) && $id > 0 ) { $names[] = activity_user_label( $id ); } }
 			$value = $names ? implode( ', ', $names ) : __( 'None observed', 'freefuture-ai-secure-monitoring' );
@@ -72,6 +77,7 @@ function render_activity_panel(): void {
 		'wait' => __( 'Wait one minute before requesting another check.', 'freefuture-ai-secure-monitoring' ),
 		'decision_saved' => __( 'Your decision has been recorded. No repair, permission change or message to another person has been performed.', 'freefuture-ai-secure-monitoring' ),
 		'baseline_saved' => __( 'The reference period was approved. Future activity will be compared with this fixed reference.', 'freefuture-ai-secure-monitoring' ),
+		'traffic_saved' => __( 'Location settings saved. The change applies to future observations.', 'freefuture-ai-secure-monitoring' ),
 		'email_saved' => __( 'Email summary preferences saved. Summaries require a confirmed recipient.', 'freefuture-ai-secure-monitoring' ),
 		'reference_resumed' => __( 'Collection of reference periods has resumed after your review. Existing approved limits have not changed.', 'freefuture-ai-secure-monitoring' ),
 		'paused' => __( 'New activity collection is paused. Existing export and connection controls keep their settings.', 'freefuture-ai-secure-monitoring' ),
@@ -99,6 +105,7 @@ function render_activity_panel(): void {
 		if ( ! empty( $health['enabled'] ) ) { echo '<p>' . esc_html__( 'The activity archive cannot be read right now. Previous decisions have not been replaced.', 'freefuture-ai-secure-monitoring' ) . '</p>'; }
 		echo '</section>'; return;
 	}
+	render_traffic_monitor( $store, $health );
 	$open = array_filter( $cases, static fn( array $row ): bool => in_array( $row['status'], array( 'new', 'planned' ), true ) );
 	$urgent = count( array_filter( $open, static fn( array $row ): bool => 'high' === $row['severity'] ) );
 	?>
@@ -173,6 +180,20 @@ function render_activity_case( array $case, array $admins, \IGuardian\ActivitySt
 	<?php
 }
 
+/** Quiet is an available, fully functional local monitoring mode. */
+function render_activity_email_choice(): void {
+	$mode = activity_email_mode();
+	$choices = array(
+		'quiet' => __( 'Dashboard only (no activity emails)', 'freefuture-ai-secure-monitoring' ),
+		'critical' => __( 'Critical events only (recommended if you want email)', 'freefuture-ai-secure-monitoring' ),
+		'summary' => __( 'Critical events, unusual activity and one daily routine summary', 'freefuture-ai-secure-monitoring' ),
+	);
+	foreach ( $choices as $key => $label ) {
+		echo '<p><label><input type="radio" name="iguardian_activity_email_mode" value="' . esc_attr( $key ) . '"' . ( $mode === $key ? ' checked' : '' ) . ' /> ' . esc_html( $label ) . '</label></p>';
+	}
+	echo '<p class="ig-muted">' . esc_html__( 'Every recorded case remains in the dashboard. Email requires a separately confirmed address; this does not change standard WordPress emails.', 'freefuture-ai-secure-monitoring' ) . '</p>';
+}
+
 function render_activity_reference( \IGuardian\ActivityStore $store, array $health ): void {
 	try { $initial = $store->meta( 'initial_snapshot' ); $reference = $store->baseline(); $candidate = $store->baselineCandidate( time() ); $frozen = (bool) $store->meta( 'baseline_frozen' ); $notification = $store->meta( 'notification_state' ); }
 	catch ( \Throwable $error ) { return; }
@@ -192,8 +213,8 @@ function render_activity_reference( \IGuardian\ActivityStore $store, array $heal
 	<p class="ig-muted"><?php esc_html_e( 'Only observed WordPress activity is covered. Direct email connections, database edits, server logs and some custom sign-in systems need separate checks. Optional AI receives only a minimized summary when you activate it.', 'freefuture-ai-secure-monitoring' ); ?></p>
 	<h4><?php esc_html_e( 'Email summaries', 'freefuture-ai-secure-monitoring' ); ?></h4>
 	<p><?php echo esc_html( notification_test_confirmed() ? __( 'The notification address has a confirmed test. Accepted messages are not a guarantee of inbox delivery.', 'freefuture-ai-secure-monitoring' ) : __( 'Confirm receipt of the test email in step 2 before activity summaries can be sent.', 'freefuture-ai-secure-monitoring' ) ); ?></p>
-	<?php if ( is_array( $notification ) && 'failed' === ( $notification['status'] ?? '' ) ) : ?><p class="ig-callout"><?php esc_html_e( 'The latest summary could not be sent. Check the notification test or contact support. Cases remain visible in this panel.', 'freefuture-ai-secure-monitoring' ); ?></p><?php endif; ?>
-	<?php setup_form_start( 'iguardian_activity_email_settings', 'iguardian-activity-email-settings' ); ?><p><label><input type="checkbox" name="iguardian_activity_email_alerts" value="1" <?php checked( activity_email_enabled() ); ?> /> <?php esc_html_e( 'Send a summary of new activity cases to the verified email address from step 2. Group repeated alerts, at most once every 15 minutes.', 'freefuture-ai-secure-monitoring' ); ?></label></p><button class="button" type="submit"><?php esc_html_e( 'Save summary preferences', 'freefuture-ai-secure-monitoring' ); ?></button></form>
+	<?php if ( is_array( $notification ) && ( 'failed' === ( $notification['status'] ?? '' ) || ! empty( $notification['daily']['failed'] ) ) ) : ?><p class="ig-callout"><?php esc_html_e( 'The latest summary could not be sent. Check the notification test or contact support. Cases remain visible in this panel.', 'freefuture-ai-secure-monitoring' ); ?></p><?php endif; ?>
+	<?php setup_form_start( 'iguardian_activity_email_settings', 'iguardian-activity-email-settings' ); ?><?php render_activity_email_choice(); ?><button class="button" type="submit"><?php esc_html_e( 'Save summary preferences', 'freefuture-ai-secure-monitoring' ); ?></button></form>
 	<?php if ( ! empty( $health['enabled'] ) ) : ?><details><summary><?php esc_html_e( 'Pause new activity collection', 'freefuture-ai-secure-monitoring' ); ?></summary><?php setup_form_start( 'iguardian_pause_activity', 'iguardian-pause-activity' ); ?><p><label><input type="checkbox" name="iguardian_pause_confirm" value="1" required /> <?php esc_html_e( 'I understand that new activity will no longer be observed. Saved records remain in the private archive.', 'freefuture-ai-secure-monitoring' ); ?></label></p><button class="button" type="submit"><?php esc_html_e( 'Pause observation', 'freefuture-ai-secure-monitoring' ); ?></button></form></details><?php endif; ?>
 	</details>
 	<?php

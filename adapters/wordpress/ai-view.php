@@ -108,4 +108,5 @@ function render_ai_panel(): void {
     </details>
     </section>
     <?php
+    render_coverage_panel();
 }

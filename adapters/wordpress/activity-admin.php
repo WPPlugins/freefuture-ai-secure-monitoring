@@ -44,10 +44,10 @@ function handle_activity_enable(): void {
 	// and unchecked submissions never disable a previously enabled protection.
 	// phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized,WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- Nonce verified above; only the exact literal opts in, without normalizing altered input.
 	if ( ( $_POST['iguardian_enable_login_protection'] ?? '' ) === '1' ) {
-		setup_save_option( 'iguardian_login_protection', array( 'enabled' => true ) );
+		setup_save_option( 'iguardian_login_protection', array( 'enabled' => true ) + (array) get_option( 'iguardian_login_protection', array() ) );
 	}
 	// phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized,WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- Nonce verified above; only the exact literal opts into summaries, never arrays or altered tokens.
-	setup_save_option( 'iguardian_activity_email_alerts', array( 'enabled' => ( $_POST['iguardian_activity_email_alerts'] ?? '' ) === '1' ) );
+	activity_save_email_choice( true );
 	// Preserve an existing blocking policy. The simple start action never relaxes it.
 	$settings = outbound_settings();
 	if ( 'off' === $settings['mode'] ) {
@@ -57,11 +57,26 @@ function handle_activity_enable(): void {
 	activity_admin_redirect( 'started' );
 }
 
+/** Preserve an existing preference during a legacy start; new forms send explicit modes. */
+function activity_save_email_choice( bool $starting ): void {
+	// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Both callers verified their nonce; accept exact tokens only.
+	$mode = $_POST['iguardian_activity_email_mode'] ?? null;
+	if ( null === $mode ) {
+		// Legacy form explicitly offered summaries; preserve its deliberate opt-in.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Exact literal only.
+		if ( ( $_POST['iguardian_activity_email_alerts'] ?? '' ) === '1' ) { $mode = 'summary'; }
+		elseif ( $starting && is_array( get_option( 'iguardian_activity_email_alerts', false ) ) ) { return; }
+		else { $mode = 'quiet'; }
+	}
+	if ( ! in_array( $mode, array( 'quiet', 'critical', 'summary' ), true ) ) { review_error( __( 'Choose a valid email preference.', 'freefuture-ai-secure-monitoring' ), 400 ); }
+	setup_save_option( 'iguardian_activity_email_alerts', array( 'enabled' => 'quiet' !== $mode, 'mode' => $mode ) );
+}
+
 function handle_activity_email_settings(): void {
 	setup_require_admin_post();
 	check_admin_referer( 'iguardian-activity-email-settings', 'iguardian_setup_nonce' );
 	// phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized,WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- Nonce verified above; exact literal opt-in needs no unslashing or normalization.
-	setup_save_option( 'iguardian_activity_email_alerts', array( 'enabled' => ( $_POST['iguardian_activity_email_alerts'] ?? '' ) === '1' ) );
+	activity_save_email_choice( false );
 	activity_admin_redirect( 'email_saved' );
 }
 

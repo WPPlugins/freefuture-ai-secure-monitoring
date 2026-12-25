@@ -17,6 +17,7 @@ defined( 'ABSPATH' ) || exit;
 const ACTIVITY_HOOK            = 'iguardian_activity_worker';
 const ACTIVITY_SETTINGS_OPTION = 'iguardian_activity_settings';
 const ACTIVITY_HEALTH_OPTION   = 'iguardian_activity_health';
+const ACTIVITY_GAP_REASONS     = array( 'busy', 'readonly', 'full', 'buffer', 'discarded', 'other' );
 const ACTIVITY_BUFFER_LIMIT    = 100;
 const ACTIVITY_ADMIN_LIMIT     = 100;
 const ACTIVITY_COUNT_LIMIT     = 1000000;
@@ -119,8 +120,16 @@ function activity_enable(): array {
 	}
 }
 
+/** SQLite primary result codes occupy the low byte, including for extended errors. */
+function activity_write_gap_reason( Throwable $error ): string {
+	$code = $error instanceof \PDOException ? ( $error->errorInfo[1] ?? null ) : null;
+	if ( ! is_int( $code ) || $code <= 0 ) { return 'other'; }
+	$reasons = array( 5 => 'busy', 6 => 'busy', 8 => 'readonly', 13 => 'full' );
+	return $reasons[ $code & 255 ] ?? 'other';
+}
+
 /** Bounded diagnostic state contains no hook payload, exception or server path. */
-function activity_mark_failure( string $code, int $lost = 0 ): void {
+function activity_mark_failure( string $code, int $lost = 0, string $reason = 'other' ): void {
 	if ( ! in_array( $code, array( 'storage', 'write', 'buffer', 'snapshot', 'schedule', 'analysis', 'settings' ), true ) ) {
 		$code = 'analysis';
 	}
@@ -138,6 +147,12 @@ function activity_mark_failure( string $code, int $lost = 0 ): void {
 			'lost_events' => min( PHP_INT_MAX - ACTIVITY_COUNT_LIMIT, max( 0, $count ) + min( ACTIVITY_COUNT_LIMIT, max( 0, $lost ) ) ),
 			'last_gap_at' => $lost > 0 ? $now : (int) ( $before['last_gap_at'] ?? 0 ),
 		);
+		if ( $lost > 0 ) {
+			$reason = 'buffer' === $code ? 'buffer' : $reason;
+			$value['last_gap_reason'] = in_array( $reason, ACTIVITY_GAP_REASONS, true ) ? $reason : 'other';
+		} elseif ( in_array( $before['last_gap_reason'] ?? null, ACTIVITY_GAP_REASONS, true ) ) {
+			$value['last_gap_reason'] = $before['last_gap_reason'];
+		}
 		if ( $value !== $before ) {
 			update_option( ACTIVITY_HEALTH_OPTION, $value, false );
 		}
@@ -318,6 +333,7 @@ function activity_flush(): void {
 	}
 	$units = array_sum( array_column( $pending, 'count' ) );
 	$sensitive = false;
+	$archive_write = false;
 	try {
 		foreach ( $pending as &$event ) {
 			if ( $event['user_id'] > 0 && 'login_success' !== $event['type'] ) {
@@ -333,17 +349,27 @@ function activity_flush(): void {
 			}
 		}
 		unset( $event );
+		$archive_write = true;
 		$store = activity_store();
 		$result = $store->appendBatch( array_values( $pending ), time() );
 		if ( (int) $result['dropped'] > 0 ) {
-			activity_mark_failure( 'write', (int) $result['dropped'] );
+			// A discard can be due to age or capacity, not necessarily a failed write.
+			activity_mark_failure( 'write', (int) $result['dropped'], 'discarded' );
 		}
 	} catch ( Throwable $error ) {
-		activity_mark_failure( 'write', (int) min( ACTIVITY_COUNT_LIMIT, $units ) );
+		$reason = $archive_write ? activity_write_gap_reason( $error ) : 'other';
+		activity_mark_failure( 'write', (int) min( ACTIVITY_COUNT_LIMIT, $units ), $reason );
 		return;
 	}
-	// Ordinary logins and mail keep the collection-only path. A successful batch
-	// with sensitive privileges can create its local case before the next cron run.
+	// A threshold crossing queues work only after the aggregate was committed.
+	// Keep mail delivery, network calls and user inventory off the login path.
+	$types = array_column( $pending, 'type' );
+	$success = in_array( 'login_success', $types, true );
+	if ( (int) $result['accepted'] > 0 && ( $success || in_array( 'login_failed', $types, true ) )
+		&& function_exists( __NAMESPACE__ . '\\activity_queue_login_peak' ) ) {
+		activity_queue_login_peak( $store, time(), $success );
+	}
+	// Privilege changes can create their local case before the next cron run.
 	if ( $sensitive && (int) $result['accepted'] > 0 ) {
 		activity_check_urgent( $store, time() );
 	}
@@ -463,10 +489,15 @@ function activity_freeze_baseline( ActivityStore $store, string $reason, int $no
 }
 
 /** Persist deduplicated suggestions only. No recommendation is executed here. */
-function activity_store_signals( ActivityStore $store, array $signals, int $now ): bool {
+function activity_store_signals( ActivityStore $store, array $signals, int $now, ?array &$current = null ): bool {
 	$clean = true;
 	foreach ( $signals as $signal ) {
 		$saved = $store->upsertIncident( $signal, $now );
+		// The same daily case can be touched again by an older window in this
+		// pass. Keep just the current, already saved volume signals in memory.
+		if ( null !== $current && isset( $signal['evidence']['window_end'] ) && 'new' === $saved['status'] && $saved['changed'] ) {
+			$current[ $saved['id'] ] = $saved;
+		}
 		if ( in_array( $signal['kind'], array( 'new_admin', 'privileges_changed', 'login_burst', 'mail_burst', 'mail_anomaly', 'suspicious_sequence', 'admin_inventory_changed', 'unsafe_registration' ), true ) ) {
 			$clean = false;
 			if ( in_array( $saved['status'], array( 'new', 'planned' ), true ) || ! empty( $saved['changed'] ) ) {
@@ -485,8 +516,18 @@ function activity_mark_analysis_range( ActivityStore $store, int $end ): void {
 	}
 }
 
+/** Give the single aggregate alert snapshot the same retention as minute counters. */
+function activity_cleanup( ActivityStore $store, int $now ): void {
+	$store->cleanup( $now );
+	$peak = $store->meta( 'live_login_peak' );
+	if ( is_array( $peak ) && (int) ( $peak['at'] ?? 0 ) < $now - 30 * 86400 ) {
+		$store->setMeta( 'live_login_peak', null );
+	}
+}
+
 /**
- * Analyze current state first, then recover at most twelve closed five-minute windows.
+ * Analyze current state first. Keep interactive passes at twelve windows and let
+ * a background worker catch up four times as fast within the same time budget.
  * The cursor, not merely a successful worker timestamp, proves backlog progress.
  */
 function activity_run_worker(): void {
@@ -501,7 +542,7 @@ function activity_run_worker(): void {
 				$maintenance_store = activity_store();
 				$maintenance_lease = $maintenance_store->acquireLease( time(), 60 );
 				if ( is_string( $maintenance_lease ) ) {
-					$maintenance_store->cleanup( time() );
+					activity_cleanup( $maintenance_store, time() );
 				}
 			}
 		} catch ( Throwable $ignored ) {
@@ -521,6 +562,8 @@ function activity_run_worker(): void {
 	$store = null;
 	$lease = null;
 	$completed = false;
+	$current = array();
+	$background = function_exists( 'wp_doing_cron' ) && wp_doing_cron();
 	try {
 		activity_flush();
 		$store = activity_store();
@@ -568,7 +611,7 @@ function activity_run_worker(): void {
 			'events' => $events, 'baseline' => $profile,
 			'snapshot_before' => $before, 'snapshot_after' => $snapshot,
 		) );
-		activity_store_signals( $store, $signals, $now );
+		activity_store_signals( $store, $signals, $now, $current );
 		$store->setMeta( 'last_snapshot', $snapshot );
 
 		$target = intdiv( $now, 300 ) * 300;
@@ -581,7 +624,8 @@ function activity_run_worker(): void {
 			activity_freeze_baseline( $store, 'analysis_gap', $now );
 		}
 		$processed = 0;
-		while ( $cursor + 300 <= $target && $processed < 12 && ( hrtime( true ) - $started_clock ) < 2000000000 ) {
+		$limit = $background ? 48 : 12;
+		while ( $cursor + 300 <= $target && $processed < $limit && ( hrtime( true ) - $started_clock ) < 2000000000 ) {
 			$window_end = $cursor + 300;
 			activity_mark_analysis_range( $store, $window_end );
 			$counts = $store->windowCounts( $cursor, $window_end );
@@ -606,7 +650,21 @@ function activity_run_worker(): void {
 		if ( null === $raw_cursor || $raw_cursor !== $cursor ) {
 			$store->setMeta( 'analysis_window', $cursor );
 		}
-		$store->cleanup( $now );
+		activity_cleanup( $store, $now );
+		$previous = $store->meta( 'worker_progress' );
+		$remaining = max( 0, $target - $cursor );
+		$stalled = 0;
+		if ( $remaining > 0 && is_array( $previous ) && ( $previous['remaining'] ?? 0 ) > 0
+			&& $remaining >= $previous['remaining'] ) {
+			// A moving cursor can still be falling behind the volume of new work.
+			$stalled = (int) ( $previous['stalled_since'] ?? 0 ) ?: $last_analysis;
+		}
+		$store->setMeta( 'worker_progress', array(
+			'processed' => $processed,
+			'remaining' => $remaining,
+			'elapsed_ms' => (int) ( ( hrtime( true ) - $started_clock ) / 1000000 ),
+			'stalled_since' => $stalled,
+		) );
 		$store->setMeta( 'last_analysis', $now );
 		$completed = $cursor >= $target;
 	} catch ( Throwable $error ) {
@@ -626,6 +684,9 @@ function activity_run_worker(): void {
 	if ( $completed ) {
 		do_action( 'iguardian_activity_checked' );
 	}
+	if ( $background && function_exists( __NAMESPACE__ . '\\activity_worker_notices' ) ) {
+		activity_worker_notices( $current );
+	}
 }
 
 /** Local health, with explicit missing-history and delayed-analysis states. */
@@ -634,11 +695,22 @@ function activity_status(): array {
 	$settings = get_option( ACTIVITY_SETTINGS_OPTION, array() );
 	$settings = is_array( $settings ) ? $settings : array();
 	$now = time();
+	// Keep the last known write failure and loss counter accessible even if
+	// SQLite itself cannot be opened. Never copy exception messages or paths.
+	$health = get_option( ACTIVITY_HEALTH_OPTION, array() );
+	$health = is_array( $health ) ? $health : array();
 	$status = array(
 		'enabled' => $enabled, 'ready' => false, 'degraded' => false, 'reasons' => array(),
 		'started_at' => (int) ( $settings['started_at'] ?? 0 ), 'resumed_at' => (int) ( $settings['resumed_at'] ?? 0 ),
 		'last_analysis' => 0, 'last_event' => 0, 'last_collection' => 0,
-		'analysis_window' => 0, 'backlog_windows' => 0, 'last_gap_at' => 0, 'lost_events' => 0,
+		'analysis_window' => 0, 'backlog_windows' => 0, 'backlog_seconds' => 0,
+		'last_processed' => 0, 'last_duration_ms' => 0, 'stalled_since' => 0,
+		'next_check' => $enabled ? (int) wp_next_scheduled( ACTIVITY_HOOK ) : 0,
+		'last_gap_at' => (int) ( $health['last_gap_at'] ?? 0 ),
+		'last_gap_reason' => in_array( $health['last_gap_reason'] ?? null, ACTIVITY_GAP_REASONS, true ) ? $health['last_gap_reason'] : '',
+		'lost_events' => max( 0, (int) ( $health['lost_events'] ?? 0 ) ),
+		'last_error_at' => (int) ( $health['last_error_at'] ?? 0 ),
+		'last_error_code' => in_array( $health['code'] ?? '', array( 'storage', 'write', 'buffer', 'snapshot', 'schedule', 'analysis', 'settings' ), true ) ? $health['code'] : '',
 		'baseline_status' => $enabled ? 'learning' : 'off',
 	);
 	try {
@@ -648,10 +720,10 @@ function activity_status(): array {
 			$raw = $store->meta( $key );
 			$status[ $key ] = is_int( $raw ) && $raw >= 0 && $raw <= $now ? $raw : 0;
 		}
-		$health = get_option( ACTIVITY_HEALTH_OPTION, array() );
-		$health = is_array( $health ) ? $health : array();
-		$status['last_gap_at'] = (int) ( $health['last_gap_at'] ?? 0 );
-		$status['lost_events'] = (int) ( $health['lost_events'] ?? 0 );
+		$progress = $store->meta( 'worker_progress' );
+		$status['last_processed'] = (int) ( $progress['processed'] ?? 0 );
+		$status['last_duration_ms'] = (int) ( $progress['elapsed_ms'] ?? 0 );
+		$status['stalled_since'] = (int) ( $progress['stalled_since'] ?? 0 );
 		$profile = $store->baseline();
 		$candidate = $store->baselineCandidate( $now );
 		if ( $enabled ) {
@@ -660,9 +732,10 @@ function activity_status(): array {
 			$status['backlog_windows'] = $cursor > 0 ? max( 0, intdiv( intdiv( $now, 300 ) * 300 - $cursor, 300 ) ) : 0;
 			$dirty = $store->meta( 'dirty_from' );
 			if ( null !== $dirty ) {
-				$status['backlog_windows'] = max( 1, $status['backlog_windows'] );
+				$status['backlog_windows'] = max( 1, $status['backlog_windows'], intdiv( $now, 300 ) - intdiv( (int) $dirty, 300 ) );
 			}
-			if ( ! wp_next_scheduled( ACTIVITY_HOOK ) ) {
+			$status['backlog_seconds'] = 300 * $status['backlog_windows'];
+			if ( ! $status['next_check'] ) {
 				$status['reasons'][] = 'schedule_missing';
 			}
 			if ( 0 === $status['last_analysis'] || $status['last_analysis'] < $now - 1200 ) {
@@ -691,6 +764,7 @@ function activity_status(): array {
 			$status['degraded'] = (bool) $status['reasons'];
 		}
 	} catch ( Throwable $error ) {
+		$status['ready'] = false;
 		$status['baseline_status'] = $enabled ? 'unavailable' : 'off';
 		$status['degraded'] = $enabled;
 		$status['reasons'][] = 'storage_unavailable';

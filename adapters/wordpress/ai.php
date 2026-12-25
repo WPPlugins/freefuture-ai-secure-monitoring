@@ -16,6 +16,7 @@ const AI_ENDPOINT = 'https://sicurezzaai.it/wp-json/guardian-store/v1/ai/';
 require_once dirname( __DIR__, 2 ) . '/src/AiReportPayload.php';
 require_once dirname( __DIR__, 2 ) . '/src/AiReportResult.php';
 require_once __DIR__ . '/ai-view.php';
+require_once __DIR__ . '/coverage.php';
 
 add_action( AI_HOOK, __NAMESPACE__ . '\\ai_run_worker' );
 add_action( 'admin_init', __NAMESPACE__ . '\\ai_ensure_schedule' );
@@ -185,6 +186,7 @@ function ai_http_marker(): object {
     return $marker;
 }
 function ai_http_authorized( array $args, string $url ): bool {
+    if ( coverage_http_authorized( $args, $url ) ) { return true; }
     return ai_enabled() && ( $args['_iguardian_ai_request'] ?? null ) === ai_http_marker()
         && in_array( $url, array( AI_ENDPOINT . 'pair', AI_ENDPOINT . 'analyze', AI_ENDPOINT . 'status' ), true )
         && 'POST' === ( $args['method'] ?? '' ) && true === ( $args['sslverify'] ?? null )

@@ -3,7 +3,7 @@
  * Plugin Name:       FreeFuture AI Secure Monitoring
  * Plugin URI:        https://sicurezzaai.it/
  * Description:       Local protection, activity alerts and optional AI guidance for small businesses managing their own WordPress site.
- * Version:           0.8.4
+ * Version:           0.9.5
  * Requires at least: 5.9
  * Requires PHP:      7.4
  * Author:            FreeFuture
@@ -38,6 +38,7 @@ if ( defined( __NAMESPACE__ . '\\PLUGIN_FILE' ) ) {
 }
 
 const PLUGIN_FILE = __FILE__;
+const PLUGIN_VERSION = '0.9.5';
 
 require_once __DIR__ . '/adapters/wordpress/compatibility.php';
 
@@ -54,16 +55,22 @@ require_once __DIR__ . '/adapters/wordpress/i-guardian.php';
 require_once __DIR__ . '/adapters/wordpress/lifecycle.php';
 require_once __DIR__ . '/adapters/wordpress/privacy.php';
 require_once __DIR__ . '/adapters/wordpress/outbound.php';
+require_once __DIR__ . '/src/LoginTraffic.php';
 require_once __DIR__ . '/src/ActivityStore.php';
 require_once __DIR__ . '/src/ActivityAnalyzer.php';
 require_once __DIR__ . '/adapters/wordpress/activity.php';
 require_once __DIR__ . '/adapters/wordpress/activity-notifications.php';
+require_once __DIR__ . '/adapters/wordpress/account-guard.php';
+require_once __DIR__ . '/adapters/wordpress/file-integrity.php';
 require_once __DIR__ . '/adapters/wordpress/login-protection.php';
+require_once __DIR__ . '/adapters/wordpress/traffic.php';
 require_once __DIR__ . '/src/AiReportPayload.php';
 require_once __DIR__ . '/src/AiReportResult.php';
 require_once __DIR__ . '/adapters/wordpress/ai.php';
 
 if ( is_admin() ) {
+	require_once __DIR__ . '/adapters/wordpress/traffic-view.php';
+	require_once __DIR__ . '/adapters/wordpress/traffic-admin.php';
 	require_once __DIR__ . '/adapters/wordpress/admin.php';
 	require_once __DIR__ . '/adapters/wordpress/setup.php';
 	require_once __DIR__ . '/adapters/wordpress/activity-admin.php';

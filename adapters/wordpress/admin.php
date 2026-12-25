@@ -16,8 +16,9 @@ add_filter( 'plugin_action_links', __NAMESPACE__ . '\\setup_plugin_link', 10, 2 
 
 function setup_enqueue_styles( string $hook ): void {
 	if ( in_array( $hook, array( 'tools_page_i-guardian', 'toplevel_page_i-guardian' ), true ) ) {
-		wp_enqueue_style( 'iguardian-setup', plugins_url( 'adapters/wordpress/setup.css', PLUGIN_FILE ), array(), '0.8.1' );
-		wp_enqueue_script( 'iguardian-activity', plugins_url( 'adapters/wordpress/activity.js', PLUGIN_FILE ), array(), '0.8.1', true );
+		wp_enqueue_style( 'iguardian-setup', plugins_url( 'adapters/wordpress/setup.css', PLUGIN_FILE ), array(), '0.9.0' );
+		wp_enqueue_style( 'iguardian-traffic', plugins_url( 'adapters/wordpress/traffic.css', PLUGIN_FILE ), array( 'iguardian-setup' ), '0.9.0' );
+		wp_enqueue_script( 'iguardian-activity', plugins_url( 'adapters/wordpress/activity.js', PLUGIN_FILE ), array(), '0.9.0', true );
 	}
 }
 

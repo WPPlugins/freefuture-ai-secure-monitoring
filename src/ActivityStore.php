@@ -104,6 +104,17 @@ final class ActivityStore
                     PRIMARY KEY(site_id,source_hash)
                 )');
                 $store->pdo->exec('CREATE INDEX IF NOT EXISTS ig_activity_login_protection_expiry ON ig_activity_login_protection(site_id,last_seen)');
+                // Optional companion to the v3 ledger. No existing counters,
+                // schema versions or export tables are rewritten on upgrade.
+                $store->pdo->exec('CREATE TABLE IF NOT EXISTS ig_activity_login_escalation (
+                    site_id INTEGER NOT NULL, source_hash TEXT NOT NULL CHECK(length(source_hash)=64),
+                    last_pause INTEGER NOT NULL, duration INTEGER NOT NULL CHECK(duration IN (60,300,900)),
+                    PRIMARY KEY(site_id,source_hash)
+                )');
+                $store->pdo->exec('CREATE TRIGGER IF NOT EXISTS ig_activity_login_escalation_cleanup
+                    AFTER DELETE ON ig_activity_login_protection BEGIN
+                    DELETE FROM ig_activity_login_escalation WHERE site_id=OLD.site_id AND source_hash=OLD.source_hash;
+                END');
                 $store->pdo->exec('CREATE TABLE IF NOT EXISTS ig_activity_incidents (
                     id INTEGER PRIMARY KEY, site_id INTEGER NOT NULL, dedupe_key TEXT NOT NULL,
                     kind TEXT NOT NULL, severity TEXT NOT NULL, evidence TEXT NOT NULL,
@@ -223,19 +234,22 @@ final class ActivityStore
     }
 
     /**
-     * Atomically decide a final standard-login result for a minimized source.
+     * Atomically decide a final login result for a minimized per-channel source.
      * The caller derives the HMAC and applies the decision; no credentials or
      * account names reach this method. A successful result never clears failures.
      *
      * @return array{blocked:bool,new_block:bool,retry_after:int,failures:int}
      */
-    public function protectLogin(string $sourceHash, bool $authenticated, int $now): array
+    public function protectLogin(string $sourceHash, bool $authenticated, int $now, int $maxPause = self::LOGIN_COOLDOWN): array
     {
         self::timestamp($now);
         if (!preg_match('/\A[a-f0-9]{64}\z/', $sourceHash) || $now > PHP_INT_MAX - self::LOGIN_RETENTION) {
             throw new InvalidArgumentException('Invalid minimized login source or time.');
         }
-        return $this->write(function () use ($sourceHash, $authenticated, $now): array {
+        if (!in_array($maxPause, [self::LOGIN_COOLDOWN, 300, 900], true)) {
+            throw new InvalidArgumentException('Unsupported automatic pause limit.');
+        }
+        return $this->write(function () use ($sourceHash, $authenticated, $now, $maxPause): array {
             $this->pruneLoginProtection($now, 100);
             $query = $this->pdo->prepare('SELECT window_start,last_seen,failures,blocked_until FROM ig_activity_login_protection WHERE site_id=? AND source_hash=?');
             $query->execute([$this->siteId, $sourceHash]);
@@ -270,7 +284,7 @@ final class ActivityStore
                 if (!$authenticated) { ++$failures; }
                 if ($failures >= self::LOGIN_FAILURE_LIMIT) {
                     $failures = self::LOGIN_FAILURE_LIMIT;
-                    $blockedUntil = $now + self::LOGIN_COOLDOWN;
+                    $blockedUntil = $now + $this->nextLoginPause($sourceHash, $now, $maxPause);
                     $newBlock = true;
                 }
             }
@@ -283,6 +297,36 @@ final class ActivityStore
             return ['blocked' => $blockedUntil > $now, 'new_block' => $newBlock,
                 'retry_after' => max(0, $blockedUntil - $now), 'failures' => $failures];
         });
+    }
+
+    /** A restored 0.8.x archive keeps fixed protection until explicit setup. */
+    public function supportsProgressiveLogin(): bool
+    {
+        return (int) $this->pdo->query("SELECT COUNT(*) FROM sqlite_master
+            WHERE (type='table' AND name='ig_activity_login_escalation')
+               OR (type='trigger' AND name='ig_activity_login_escalation_cleanup')")->fetchColumn() === 2;
+    }
+
+    /**
+     * Called only for a newly reached threshold, inside the ledger transaction.
+     * Each new pause within an hour of the previous one advances one step.
+     * Requests during an active pause cannot extend it or increase its level.
+     */
+    private function nextLoginPause(string $sourceHash, int $now, int $maxPause): int
+    {
+        if ($maxPause === self::LOGIN_COOLDOWN || !$this->supportsProgressiveLogin()) {
+            return self::LOGIN_COOLDOWN;
+        }
+        $query = $this->pdo->prepare('SELECT last_pause,duration FROM ig_activity_login_escalation WHERE site_id=? AND source_hash=?');
+        $query->execute([$this->siteId, $sourceHash]);
+        $previous = $query->fetch(PDO::FETCH_ASSOC);
+        $duration = self::LOGIN_COOLDOWN;
+        if ($previous && (int) $previous['last_pause'] > $now - self::LOGIN_RETENTION && (int) $previous['last_pause'] <= $now) {
+            $duration = min($maxPause, (int) $previous['duration'] === self::LOGIN_COOLDOWN ? 300 : 900);
+        }
+        $save = $this->pdo->prepare('INSERT OR REPLACE INTO ig_activity_login_escalation(site_id,source_hash,last_pause,duration) VALUES(?,?,?,?)');
+        $save->execute([$this->siteId, $sourceHash, $now, $duration]);
+        return $duration;
     }
 
     /**
@@ -456,6 +500,43 @@ final class ActivityStore
             if (array_key_exists($row['type'], $result)) { $result[$row['type']] = (int) $row['total']; }
         }
         return $result;
+    }
+
+    /** Serialize the read/modify/write so simultaneous logins cannot erase counters. */
+    public function recordTraffic(int $now, string $channel, string $token, string $country, string $network, string $previousToken = ''): ?array
+    {
+        return $this->write(function () use ($now, $channel, $token, $country, $network, $previousToken): ?array {
+            $previous = $this->meta('login_traffic') ?? [];
+            // Merge yesterday's token at UTC rollover within the same transaction.
+            if ($previousToken !== '' && $token !== '' && preg_match('/\A[a-f0-9]{24}\z/', $previousToken)) {
+                unset($previous['sources'][$previousToken]);
+            }
+            [$state, $signal] = LoginTraffic::record($previous, $now, $channel, $token, $country, $network);
+            if ($signal !== null) { $state['pending'] = $signal; }
+            $this->putMeta('login_traffic', $state);
+            return $signal;
+        });
+    }
+
+    public function acknowledgeTraffic(int $at): void
+    {
+        $this->write(function () use ($at): void {
+            $state = $this->meta('login_traffic');
+            if (($state['pending']['window_end'] ?? null) === $at) {
+                unset($state['pending']);
+                $this->putMeta('login_traffic', $state);
+            }
+        });
+    }
+
+    public function trimTraffic(int $now): void
+    {
+        $this->write(function () use ($now): void {
+            $snapshot = $this->meta('login_traffic');
+            if (!is_array($snapshot)) { return; }
+            $trimmed = LoginTraffic::trim($snapshot, $now);
+            if ($snapshot !== $trimmed) { $this->putMeta('login_traffic', $trimmed); }
+        });
     }
 
     public function meta(string $key)
